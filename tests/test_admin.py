@@ -132,7 +132,6 @@ class TestAdmin:
 
         assert page_content.versions.first().state == PUBLISHED
         assert not TimedPublishingInterval.objects.filter(version=version).exists()
-        page_content.refresh_from_db()
         assert Client().get(page_content.page.get_absolute_url()).status_code == 200
 
     @pytest.mark.parametrize("existing_interval", [False, True])
@@ -159,8 +158,9 @@ class TestAdmin:
         if existing_interval:
             assert version.visibility.pk == interval.pk
 
-    def test_publish_forbidden_response_preserves_draft(self, request_factory, page_content, future_datetime):
+    def test_publish_forbidden_response_preserves_draft(self, request_factory, admin_user, page_content, future_datetime):
         version = page_content.versions.first()
+        interval = TimedPublishingInterval.objects.create(version=version, start=future_datetime)
         admin = Mock()
         admin.get_object.return_value = version
         forbidden = HttpResponseForbidden()
@@ -170,11 +170,13 @@ class TestAdmin:
             "visibility_end_1": future_datetime.strftime("%H:%M"),
         })
 
+        request.user = admin_user
         response = patch_publish_view(original_view)(admin, request, str(version.pk))
 
         assert response is forbidden
         assert page_content.versions.first().state == DRAFT
-        assert not TimedPublishingInterval.objects.filter(version=version).exists()
+        interval.refresh_from_db()
+        assert interval.start == future_datetime
 
     @override_settings(DJANGOCMS_TIMED_PUBLISHING_BUTTON=True)
     def test_denied_editor_cannot_schedule_expiry(
