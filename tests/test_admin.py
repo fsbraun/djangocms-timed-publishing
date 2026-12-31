@@ -1,12 +1,16 @@
 from datetime import timedelta
+from unittest.mock import Mock
 
 import pytest
 
+from django.http import HttpResponseForbidden
 from django.test import Client, override_settings
 
 from cms.utils.urlutils import admin_reverse
 from djangocms_versioning.constants import DRAFT, PUBLISHED
+from djangocms_versioning.models import Version
 
+from djangocms_timed_publishing.cms_config import patch_publish_view
 from djangocms_timed_publishing.models import TimedPublishingInterval
 
 
@@ -107,16 +111,23 @@ class TestAdmin:
         # No visibility should be created
         assert not hasattr(page_content.versions.first(), "visibility") or not TimedPublishingInterval.objects.filter(version=version).exists()
 
-    def test_publish_does_publish_without_form_data(self, client, admin_user, page_content):
+    @pytest.mark.parametrize("action", ["publish", "timed_publish"])
+    def test_publish_does_publish_without_form_data(self, client, admin_user, page_content, action):
         version = page_content.versions.first()
-        url = admin_reverse("djangocms_versioning_pagecontentversion_publish", args=(version.pk,))
+        url = admin_reverse(f"djangocms_versioning_pagecontentversion_{action}", args=(version.pk,))
         client.login(username=admin_user.username, password='admin123')
         client.post(url)
 
         assert page_content.versions.first().state == PUBLISHED
+        assert not TimedPublishingInterval.objects.filter(version=version).exists()
 
-    def test_publish_does_respect_form_data(self, client, admin_user, page_content, future_datetime, far_future_datetime):
+    @pytest.mark.parametrize("existing_interval", [False, True])
+    def test_publish_does_respect_form_data(
+        self, client, admin_user, page_content, future_datetime, far_future_datetime, existing_interval
+    ):
         version = page_content.versions.first()
+        if existing_interval:
+            interval = TimedPublishingInterval.objects.create(version=version, end=future_datetime)
         url = admin_reverse("djangocms_versioning_pagecontentversion_timed_publish", args=(version.pk,))
         client.login(username=admin_user.username, password='admin123')
         data = {
@@ -129,7 +140,43 @@ class TestAdmin:
 
         version = page_content.versions.first()
         assert version.state == PUBLISHED
-        assert hasattr(version, "visibility")
+        assert version.visibility.start == future_datetime.replace(second=0, microsecond=0)
+        assert version.visibility.end == far_future_datetime.replace(second=0, microsecond=0)
+        if existing_interval:
+            assert version.visibility.pk == interval.pk
+
+    def test_publish_forbidden_response_preserves_draft(self, request_factory, page_content, future_datetime):
+        version = page_content.versions.first()
+        admin = Mock()
+        admin.get_object.return_value = version
+        forbidden = HttpResponseForbidden()
+        original_view = Mock(return_value=forbidden)
+        request = request_factory.post("/", {
+            "visibility_end_0": future_datetime.date().isoformat(),
+            "visibility_end_1": future_datetime.strftime("%H:%M"),
+        })
+
+        response = patch_publish_view(original_view)(admin, request, str(version.pk))
+
+        assert response is forbidden
+        assert page_content.versions.first().state == DRAFT
+        assert not TimedPublishingInterval.objects.filter(version=version).exists()
+
+    @override_settings(DJANGOCMS_TIMED_PUBLISHING_BUTTON=True)
+    def test_denied_editor_cannot_schedule_expiry(
+        self, client, admin_user, page_content, future_datetime, monkeypatch
+    ):
+        version = page_content.versions.first()
+        monkeypatch.setattr(Version, "has_publish_permission", lambda self, user: False)
+        client.force_login(admin_user)
+        url = admin_reverse("djangocms_versioning_pagecontentversion_timed_publish", args=(version.pk,))
+        client.post(url, {
+            "visibility_end_0": future_datetime.date().isoformat(),
+            "visibility_end_1": future_datetime.strftime("%H:%M"),
+        })
+
+        assert page_content.versions.first().state == DRAFT
+        assert not TimedPublishingInterval.objects.filter(version=version).exists()
 
     @override_settings(CMS_PAGE_CACHE=False)
     @pytest.mark.parametrize("published", [True, False])
@@ -221,6 +268,10 @@ class TestAdmin:
         content = response.content.decode()
 
         assert "Pending" in content
+
+        interval.start = past_datetime
+        interval.save()
+        assert "Published" in client.get(url).content.decode()
 
         interval.start = past_datetime - timedelta(days=1)
         interval.end = past_datetime

@@ -1,15 +1,49 @@
 from datetime import timedelta
+from unittest.mock import Mock
 
 import pytest
 
+from cms.toolbar.items import ButtonList
 from cms.toolbar.utils import get_object_edit_url, get_object_preview_url
 from cms.utils.urlutils import admin_reverse
+from djangocms_versioning.models import Version
 
+from djangocms_timed_publishing.cms_toolbars import TimedPublicationsToolbar
 from djangocms_timed_publishing.models import TimedPublishingInterval
 
 
 @pytest.mark.django_db
 class TestToolbar:
+    def test_edit_without_publish_permission_hides_timed_menu_item(
+        self, client, admin_user, page_content, settings, monkeypatch
+    ):
+        settings.DJANGOCMS_TIMED_PUBLISHING_BUTTON = False
+        monkeypatch.setattr(Version, "has_publish_permission", lambda self, user: False)
+        client.force_login(admin_user)
+        version = page_content.versions.first()
+        url = admin_reverse("djangocms_versioning_pagecontentversion_timed_publish", args=(version.pk,))
+
+        response = client.get(get_object_edit_url(page_content))
+        content = response.content.decode()
+
+        assert response.status_code == 200
+        assert "Version" in content
+        assert "Publish with time limits" not in content
+        assert url not in content
+
+    def test_missing_publish_button_does_not_add_timed_action(self):
+        buttons = ButtonList()
+        preview = buttons.add_button("Preview", "/preview/")
+        toolbar = Mock(spec=TimedPublicationsToolbar)
+        toolbar.toolbar = Mock()
+        toolbar.toolbar.get_right_items.return_value = [buttons]
+
+        TimedPublicationsToolbar._update_publish_button(toolbar, "/timed/")
+
+        assert buttons.buttons == [preview]
+        assert preview.url == "/preview/"
+        toolbar.toolbar.add_item.assert_not_called()
+
     def test_toolbar_offers_timed_publishing(self, client, admin_user, page_content):
         """Test that the toolbar initializes correctly for an admin user"""
         client.login(username=admin_user.username, password='admin123')
