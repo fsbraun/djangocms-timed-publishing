@@ -1,7 +1,6 @@
-from urllib.parse import unquote
-
 from django.contrib import admin
-from django.db import models
+from django.contrib.admin.utils import unquote
+from django.db import models, transaction
 from django.http import HttpResponse, HttpResponseNotAllowed
 from django.shortcuts import render
 from django.urls import path
@@ -11,12 +10,9 @@ from django.utils.translation import gettext_lazy as _
 from cms.app_base import CMSAppConfig
 from cms.constants import MODAL_HTML_REDIRECT
 from djangocms_versioning import constants
-from djangocms_versioning.admin import VersionAdmin
-from djangocms_versioning.cms_toolbars import VersioningToolbar
 from djangocms_versioning.managers import PublishedContentManagerMixin
 from djangocms_versioning.models import Version
 
-from .cms_toolbars import _get_published_page_version
 from .forms import TimedPublishingForm
 from .models import TimedPublishingInterval
 
@@ -61,23 +57,33 @@ def patch_publish_view(original_view):
         visibility_start = form.cleaned_data["visibility_start"]
         visibility_end = form.cleaned_data["visibility_end"]
 
-        if visibility_start or visibility_end:
-            # Check version exists
-            version = self.get_object(request, unquote(object_id))
-            if version is None:
-                return self._get_obj_does_not_exist_redirect(
-                    request, self.model._meta, object_id
-                )
+        version = self.get_object(request, unquote(object_id))
+        if version is None:
+            return self._get_obj_does_not_exist_redirect(
+                request, self.model._meta, object_id
+            )
+        with transaction.atomic():
+            # Both refusals and successful publishes redirect. Lock the draft
+            # so only this request's transition can enable a schedule write.
+            draft = Version.objects.select_for_update().filter(pk=version.pk, state=constants.DRAFT).first()
+            if draft and draft.can_be_published() and draft.check_publish.as_bool(request.user):
+                # CMS resolves public URLs during publication. A stale interval
+                # must not hide the draft from that lookup.
+                intervals = TimedPublishingInterval.objects.filter(version=draft)
+                intervals.update(start=None, end=None)
+                response = original_view(self, request, object_id, *args, **kwargs)
+                if not Version.objects.filter(pk=draft.pk, state=constants.PUBLISHED).exists():
+                    transaction.set_rollback(True)
+                elif visibility_start or visibility_end:
+                    TimedPublishingInterval.objects.update_or_create(
+                        version=draft,
+                        defaults={"start": visibility_start, "end": visibility_end},
+                    )
+                else:
+                    intervals.delete()
             else:
-                TimedPublishingInterval.objects.update_or_create(
-                    version=version,
-                    defaults={
-                        'start': visibility_start,
-                        'end': visibility_end,
-                    }
-                )
+                response = original_view(self, request, object_id, *args, **kwargs)
 
-        response = original_view(self, request, object_id, *args, **kwargs)
         if response.status_code in (301, 302, 303, 307, 308):  # Redirect?
             # Need to close the modal
             return HttpResponse(MODAL_HTML_REDIRECT.format(url=response.url))
@@ -128,10 +134,13 @@ def get_state(self: admin.ModelAdmin, obj: Version) -> str:
             return PENDING
         elif obj.visibility.end and obj.visibility.end < timezone.now():
             return EXPIRED
-    return dict(constants.VERSION_STATES)[obj.state]
+    return str(dict(constants.VERSION_STATES)[obj.state])
 
 
 class TimedPublishingConfig(CMSAppConfig):
+    # def __init__(*args, **kwargs):
+    from djangocms_versioning.admin import VersionAdmin
+
     VersionAdmin.get_urls = patch_get_urls(VersionAdmin.get_urls)
     VersionAdmin.timed_publish_view = patch_publish_view(VersionAdmin.publish_view)
     VersionAdmin.get_state = get_state
@@ -140,4 +149,3 @@ class TimedPublishingConfig(CMSAppConfig):
     PublishedContentManagerMixin.get_queryset = patch_get_queryset(
         PublishedContentManagerMixin.get_queryset
     )
-    VersioningToolbar._get_published_page_version = _get_published_page_version

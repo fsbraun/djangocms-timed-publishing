@@ -5,25 +5,12 @@ from django.utils import timezone
 from django.utils.formats import localize
 from django.utils.translation import gettext as _
 
-from cms.models import PageContent
 from cms.toolbar.items import Break, ButtonList, ModalButton
 from cms.toolbar_base import CMSToolbar
 from cms.toolbar_pool import toolbar_pool
 from djangocms_versioning import constants, versionables
 from djangocms_versioning.cms_toolbars import VERSIONING_MENU_IDENTIFIER
 from djangocms_versioning.models import Version
-
-
-def _get_published_page_version(self):
-    language = self.current_lang
-
-    # Exit the current toolbar object is not a Page / PageContent instance
-    if not isinstance(self.toolbar.obj, PageContent) or not self.page:  # pragma: no cover
-        return
-
-    return PageContent.objects.filter(
-        page=self.page, language=language
-    ).select_related("page").first()
 
 
 @toolbar_pool.register
