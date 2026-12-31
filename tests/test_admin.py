@@ -2,6 +2,8 @@ from datetime import timedelta
 
 import pytest
 
+from django.test import Client, override_settings
+
 from cms.utils.urlutils import admin_reverse
 from djangocms_versioning.constants import DRAFT, PUBLISHED
 
@@ -128,6 +130,55 @@ class TestAdmin:
         version = page_content.versions.first()
         assert version.state == PUBLISHED
         assert hasattr(version, "visibility")
+
+    @override_settings(CMS_PAGE_CACHE=False)
+    @pytest.mark.parametrize("published", [True, False])
+    @pytest.mark.parametrize("existing_interval", [False, True])
+    def test_refused_publish_preserves_visibility(
+        self, client, user, admin_user, page_content, future_datetime, published, existing_interval
+    ):
+        version = page_content.versions.first()
+        if published:
+            version.publish(admin_user)
+        intervals = TimedPublishingInterval.objects.filter(version=version)
+        if existing_interval:
+            TimedPublishingInterval.objects.create(version=version, end=future_datetime)
+        before = list(intervals.values())
+        if published:
+            assert Client().get(page_content.page.get_absolute_url()).status_code == 200
+
+        user.is_staff = True
+        user.save()
+        client.force_login(user)
+        url = admin_reverse("djangocms_versioning_pagecontentversion_timed_publish", args=(version.pk,))
+        response = client.post(url, {
+            "visibility_start_0": future_datetime.date().isoformat(),
+            "visibility_start_1": future_datetime.strftime("%H:%M"),
+        })
+
+        assert response.status_code == 200
+        assert page_content.versions.first().state == (PUBLISHED if published else DRAFT)
+        assert list(intervals.values()) == before
+        if published:
+            assert Client().get(page_content.page.get_absolute_url()).status_code == 200
+
+    def test_interval_failure_rolls_back_publish(self, client, admin_user, page_content, future_datetime, monkeypatch):
+        version = page_content.versions.first()
+        client.force_login(admin_user)
+        url = admin_reverse("djangocms_versioning_pagecontentversion_timed_publish", args=(version.pk,))
+
+        def fail_save(*args, **kwargs):
+            raise RuntimeError("Interval save failed")
+
+        monkeypatch.setattr(TimedPublishingInterval, "save", fail_save)
+        with pytest.raises(RuntimeError, match="Interval save failed"):
+            client.post(url, {
+                "visibility_end_0": future_datetime.date().isoformat(),
+                "visibility_end_1": future_datetime.strftime("%H:%M"),
+            })
+
+        assert page_content.versions.first().state == DRAFT
+        assert not TimedPublishingInterval.objects.filter(version=version).exists()
 
     def test_publish_gracefully_handles_id_mismatch(self, client, admin_user, page_content, future_datetime, far_future_datetime):
         version = page_content.versions.first()

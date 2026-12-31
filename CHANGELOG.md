@@ -1,5 +1,9 @@
 # Changelog
 
+## [1.0.2] - 2026-12-31
+
+- **Security** Fixed a permission bypass that allowed staff without publish permissions to change visibility dates and take published pages offline. Visibility dates are now saved only when publication succeeds. Reported by Vishal Belbase (@Vishalmbelbase).
+
 ## [1.0.1] - 2026-03-07
 
 - fix: Modal did not close
