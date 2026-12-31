@@ -121,6 +121,20 @@ class TestAdmin:
         assert page_content.versions.first().state == PUBLISHED
         assert not TimedPublishingInterval.objects.filter(version=version).exists()
 
+    @override_settings(CMS_PAGE_CACHE=False)
+    def test_blank_dates_clear_existing_interval_on_publish(self, client, admin_user, page_content, future_datetime):
+        version = page_content.versions.first()
+        TimedPublishingInterval.objects.create(version=version, start=future_datetime)
+        client.force_login(admin_user)
+        url = admin_reverse("djangocms_versioning_pagecontentversion_timed_publish", args=(version.pk,))
+
+        client.post(url)
+
+        assert page_content.versions.first().state == PUBLISHED
+        assert not TimedPublishingInterval.objects.filter(version=version).exists()
+        page_content.refresh_from_db()
+        assert Client().get(page_content.page.get_absolute_url()).status_code == 200
+
     @pytest.mark.parametrize("existing_interval", [False, True])
     def test_publish_does_respect_form_data(
         self, client, admin_user, page_content, future_datetime, far_future_datetime, existing_interval
@@ -180,9 +194,9 @@ class TestAdmin:
 
     @override_settings(CMS_PAGE_CACHE=False)
     @pytest.mark.parametrize("published", [True, False])
-    @pytest.mark.parametrize("existing_interval", [False, True])
+    @pytest.mark.parametrize("existing_interval, blank_dates", [(False, False), (True, False), (True, True)])
     def test_refused_publish_preserves_visibility(
-        self, client, user, admin_user, page_content, future_datetime, published, existing_interval
+        self, client, user, admin_user, page_content, future_datetime, published, existing_interval, blank_dates
     ):
         version = page_content.versions.first()
         if published:
@@ -198,10 +212,11 @@ class TestAdmin:
         user.save()
         client.force_login(user)
         url = admin_reverse("djangocms_versioning_pagecontentversion_timed_publish", args=(version.pk,))
-        response = client.post(url, {
+        data = {} if blank_dates else {
             "visibility_start_0": future_datetime.date().isoformat(),
             "visibility_start_1": future_datetime.strftime("%H:%M"),
-        })
+        }
+        response = client.post(url, data)
 
         assert response.status_code == 200
         assert page_content.versions.first().state == (PUBLISHED if published else DRAFT)

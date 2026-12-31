@@ -57,26 +57,25 @@ def patch_publish_view(original_view):
         visibility_start = form.cleaned_data["visibility_start"]
         visibility_end = form.cleaned_data["visibility_end"]
 
-        if visibility_start or visibility_end:
-            # Check version exists
-            version = self.get_object(request, unquote(object_id))
-            if version is None:
-                return self._get_obj_does_not_exist_redirect(
-                    request, self.model._meta, object_id
-                )
-            with transaction.atomic():
-                # Both refusals and successful publishes redirect. Lock the draft
-                # so only this request's transition can enable a schedule write.
-                versions = Version.objects.filter(pk=version.pk)
-                was_draft = versions.select_for_update().filter(state=constants.DRAFT).exists()
-                response = original_view(self, request, object_id, *args, **kwargs)
-                if was_draft and versions.filter(state=constants.PUBLISHED).exists():
+        version = self.get_object(request, unquote(object_id))
+        if version is None:
+            return self._get_obj_does_not_exist_redirect(
+                request, self.model._meta, object_id
+            )
+        with transaction.atomic():
+            # Both refusals and successful publishes redirect. Lock the draft
+            # so only this request's transition can enable a schedule write.
+            versions = Version.objects.filter(pk=version.pk)
+            was_draft = versions.select_for_update().filter(state=constants.DRAFT).exists()
+            response = original_view(self, request, object_id, *args, **kwargs)
+            if was_draft and versions.filter(state=constants.PUBLISHED).exists():
+                if visibility_start or visibility_end:
                     TimedPublishingInterval.objects.update_or_create(
                         version=version,
                         defaults={"start": visibility_start, "end": visibility_end},
                     )
-        else:
-            response = original_view(self, request, object_id, *args, **kwargs)
+                else:
+                    TimedPublishingInterval.objects.filter(version=version).delete()
 
         if response.status_code in (301, 302, 303, 307, 308):  # Redirect?
             # Need to close the modal
